@@ -3923,6 +3923,135 @@ class Tests(dbusmock.DBusTestCase):
 
         os.unlink(config.name)
 
+    def start_critical_battery(self, before, critical):
+        """Start on a MacBook and let one reading ask for the critical action"""
+        self.start_logind({"CanHybridSleep": "no", "CanHibernate": "no"})
+        self.testbed.add_device(
+            "virtual", "virtual/dmi", None,
+            ["id/product_name", "MacBook Air (13-inch, M4, 2025)"], [])
+        attrs = {"type": "Battery", "present": "1", "status": "Discharging",
+                 "energy_full": "50000000", "energy_full_design": "50000000",
+                 "energy_now": "25000000", "capacity": "50",
+                 "voltage_now": "12000000", "current_now": "-500000",
+                 # without a power value the battery is polled every 5 s
+                 "power_now": "6000000", **before}
+        self.testbed.add_device(
+            "power_supply", "macsmc-ac", None,
+            ["type", "Mains", "online", "1" if attrs["status"] == "Charging" else "0"], [])
+        bat = self.testbed.add_device(
+            "power_supply", "macsmc-battery", None,
+            [text for item in attrs.items() for text in item], [])
+
+        config = tempfile.NamedTemporaryFile(mode="w")
+        self.addCleanup(config.close)
+        config.write("[UPower]\nUsePercentageForPolicy=true\nPercentageAction=2.0\n"
+                     "CriticalPowerAction=PowerOff\n")
+        config.flush()
+        self.start_daemon(cfgfile=config.name, warns=True)
+        self.assertEqual(self.get_dbus_display_property("WarningLevel"), UP_DEVICE_LEVEL_NONE)
+
+        self.set_battery(bat, critical)
+        self.testbed.uevent(bat, "change")
+        self.daemon_log.check_line("About to take action in 20 seconds", timeout=2)
+        return bat
+
+    def set_battery(self, bat, attrs):
+        """Change the battery without an event"""
+        for name, value in attrs.items():
+            self.testbed.set_attribute(bat, name, value)
+
+    def assertNoCriticalAction(self, percentage):
+        self.daemon_log.check_line(
+            "Not taking action, the battery is not critical any more",
+            timeout=UP_DAEMON_ACTION_DELAY + 1.5)
+        self.daemon_log.check_no_line("About to take critical power action", wait=1)
+        self.assertEqual(self.get_dbus_display_property("WarningLevel"), UP_DEVICE_LEVEL_NONE)
+        self.assertEqual(self.get_dbus_display_property("Percentage"), percentage)
+        # only the delay inhibitor is left
+        self.assertEqual(len(self.logind_obj.ListInhibitors()), 1)
+
+    def assertCriticalAction(self, delay=0):
+        self.daemon_log.check_line(
+            "About to take critical power action: PowerOff",
+            timeout=UP_DAEMON_ACTION_DELAY + 1.5 + delay)
+
+    def test_critical_action_not_after_a_wrong_empty_reading(self):
+        """The battery read as empty once and the kernel sent no event after it"""
+        bat = self.start_critical_battery({}, {"capacity": "0", "energy_now": "0"})
+        self.set_battery(bat, {"capacity": "50", "energy_now": "25000000"})
+        self.assertNoCriticalAction(50.0)
+
+    def test_critical_action_not_after_a_wrong_percentage(self):
+        """Only the percentage was wrong once"""
+        bat = self.start_critical_battery({}, {"capacity": "1"})
+        self.set_battery(bat, {"capacity": "50"})
+        self.assertNoCriticalAction(50.0)
+
+    def test_critical_action_not_after_a_short_discharge_on_ac(self):
+        """A load peak drains a nearly empty battery for a moment while it charges"""
+        bat = self.start_critical_battery(
+            {"status": "Charging", "current_now": "1000000", "capacity": "2", "energy_now": "1000000"},
+            {"status": "Discharging", "current_now": "-300000"})
+        self.set_battery(bat, {"status": "Charging", "current_now": "1000000"})
+        self.assertNoCriticalAction(2.0)
+
+    def test_critical_action_empty_battery(self):
+        """A battery that is still empty after the delay"""
+        self.start_critical_battery({}, {"capacity": "1", "energy_now": "500000"})
+        self.assertCriticalAction()
+
+    def test_critical_action_weak_charger(self):
+        """A charger that cannot stop the battery from draining"""
+        self.start_critical_battery(
+            {"status": "Charging", "current_now": "1000000", "capacity": "2", "energy_now": "1000000"},
+            {"status": "Discharging", "current_now": "-300000"})
+        self.assertCriticalAction()
+
+    def fail_battery_reads(self, bat, names):
+        """Reading a directory is an error. No event."""
+        real = os.path.realpath(self.testbed.get_root_dir() + bat)
+        for name in names:
+            os.unlink(os.path.join(real, name))
+            os.mkdir(os.path.join(real, name))
+
+    def test_critical_action_charge_unreadable(self):
+        """The kernel cannot read the charge of the empty battery after the delay"""
+        bat = self.start_critical_battery({}, {"capacity": "1", "energy_now": "500000"})
+        self.fail_battery_reads(bat, ["capacity", "energy_now"])
+        self.assertCriticalAction()
+
+    def test_critical_action_status_unreadable(self):
+        """The same with its status, where 0 % would look like no discharge"""
+        bat = self.start_critical_battery({}, {"capacity": "0", "energy_now": "0"})
+        self.fail_battery_reads(bat, ["status", "current_now"])
+        self.assertCriticalAction()
+
+    def test_critical_action_present_unreadable(self):
+        """The same with its presence, where it would look like no battery"""
+        bat = self.start_critical_battery({}, {"capacity": "1", "energy_now": "500000"})
+        self.fail_battery_reads(bat, ["present"])
+        self.assertCriticalAction()
+
+    def test_critical_action_reading_hangs(self):
+        """A read of the empty battery that never returns after the delay"""
+        bat = self.start_critical_battery({}, {"capacity": "1", "energy_now": "500000"})
+        capacity = os.path.realpath(self.testbed.get_root_dir() + bat) + "/capacity"
+        # Opening a FIFO without a writer blocks.
+        fifo = os.path.join(self.upower_history_dir, "fifo")
+        os.mkfifo(fifo)
+        os.unlink(capacity)
+        os.link(fifo, capacity)
+        try:
+            self.assertCriticalAction(delay=1)
+        finally:
+            # Let the daemon go on, so that it can stop.
+            os.unlink(capacity)
+            with open(capacity, "w") as f:
+                f.write("1")
+            os.close(os.open(fifo, os.O_RDWR))
+        # Not a second time when the read returns.
+        self.daemon_log.check_no_line("About to take critical power action", wait=2)
+
     def test_critical_action_is_ignored_when_performing_battery_recalibration(self):
         """check that critical action is ignored when performing battery recalibration"""
 

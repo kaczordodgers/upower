@@ -91,6 +91,7 @@ static gboolean	up_daemon_get_on_ac_local 	(UpDaemon	*daemon, gboolean *has_ac);
 G_DEFINE_TYPE_WITH_PRIVATE (UpDaemon, up_daemon, UP_TYPE_EXPORTED_DAEMON_SKELETON)
 
 #define UP_DAEMON_ACTION_DELAY				20 /* seconds */
+#define UP_DAEMON_ACTION_REFRESH_TIMEOUT		1 /* seconds */
 #define UP_INTERFACE_PREFIX				"org.freedesktop.UPower."
 
 /**
@@ -749,16 +750,127 @@ up_daemon_set_on_battery (UpDaemon *daemon, gboolean on_battery)
 	up_exported_daemon_set_on_battery (UP_EXPORTED_DAEMON (daemon), on_battery);
 }
 
+typedef struct {
+	UpBackend	*backend;
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 refreshed;
+} ActionGuard;
+
+/* Takes the action when the main thread is stuck reading a battery.
+ * Returns non-NULL if it did. */
+static gpointer
+action_guard_thread (gpointer user_data)
+{
+	ActionGuard *guard = user_data;
+	gint64 deadline = g_get_monotonic_time () + UP_DAEMON_ACTION_REFRESH_TIMEOUT * G_TIME_SPAN_SECOND;
+	gboolean refreshed;
+
+	g_mutex_lock (&guard->lock);
+	while (!guard->refreshed)
+		if (!g_cond_wait_until (&guard->cond, &guard->lock, deadline))
+			break;
+	refreshed = guard->refreshed;
+	g_mutex_unlock (&guard->lock);
+
+	if (refreshed)
+		return NULL;
+
+	g_warning ("Reading the battery takes too long, taking the critical action without it");
+	up_backend_take_action (guard->backend);
+	return GINT_TO_POINTER (TRUE);
+}
+
+/* Returns %FALSE if a battery did not give a usable reading. */
+static gboolean
+up_daemon_refresh_batteries_before_action (UpDaemon *daemon)
+{
+	g_autoptr(GPtrArray) array = up_device_list_get_array (daemon->priv->power_devices);
+	gboolean usable = TRUE;
+
+	for (guint i = 0; i < array->len; i++) {
+		UpDevice *device = g_ptr_array_index (array, i);
+		UpDeviceKind type;
+		UpDeviceState state;
+		gboolean power_supply, present;
+		gdouble percentage;
+
+		g_object_get (device,
+			      "type", &type,
+			      "power-supply", &power_supply,
+			      "is-present", &present,
+			      NULL);
+		if (type != UP_DEVICE_KIND_BATTERY || !power_supply || !present)
+			continue;
+
+		up_device_refresh_internal (device, UP_REFRESH_POLL);
+
+		g_object_get (device,
+			      "is-present", &present,
+			      "state", &state,
+			      "percentage", &percentage,
+			      NULL);
+		/* A failed read of these looks like a missing battery or an unknown state */
+		if (!present ||
+		    ((state == UP_DEVICE_STATE_UNKNOWN || state == UP_DEVICE_STATE_EMPTY) &&
+		     percentage <= daemon->priv->action_percentage))
+			usable = FALSE;
+	}
+
+	return usable;
+}
+
 static gboolean
 take_action_timeout_cb (UpDaemon *daemon)
 {
+	ActionGuard guard = { .backend = daemon->priv->backend };
+	g_autoptr(GError) error = NULL;
+	GThread *thread;
+	gboolean usable = FALSE;
+	gboolean taken = FALSE;
+
 	/* Release the inhibitor lock first, otherwise our action may be canceled */
 	if (daemon->priv->critical_action_lock_fd >= 0) {
 		close (daemon->priv->critical_action_lock_fd);
 		daemon->priv->critical_action_lock_fd = -1;
 	}
 
-	up_backend_take_action (daemon->priv->backend);
+	/* The level may come from a single wrong or outdated reading, and the next
+	 * poll can be later than this. So read the batteries again, but neither a
+	 * failing nor a hanging read may keep an empty battery from the action. */
+	g_mutex_init (&guard.lock);
+	g_cond_init (&guard.cond);
+	thread = g_thread_try_new ("critical-action", action_guard_thread, &guard, &error);
+	if (thread != NULL) {
+		usable = up_daemon_refresh_batteries_before_action (daemon);
+
+		g_mutex_lock (&guard.lock);
+		guard.refreshed = TRUE;
+		g_cond_signal (&guard.cond);
+		g_mutex_unlock (&guard.lock);
+
+		taken = g_thread_join (thread) != NULL;
+	} else {
+		g_warning ("Not reading the battery again before the critical action: %s", error->message);
+	}
+	g_cond_clear (&guard.cond);
+	g_mutex_clear (&guard.lock);
+
+	if (usable && !taken) {
+		UpDeviceLevel warning_level;
+
+		up_daemon_update_display_battery (daemon);
+		warning_level = up_daemon_get_warning_level_local (daemon);
+		if (warning_level != UP_DEVICE_LEVEL_ACTION) {
+			g_debug ("Not taking action, the battery is not critical any more");
+			/* This also removes the timeout */
+			up_daemon_set_warning_level (daemon, warning_level);
+			return G_SOURCE_REMOVE;
+		}
+	}
+
+	if (!taken)
+		up_backend_take_action (daemon->priv->backend);
 
 	g_debug ("Backend was notified to take action. The timeout will be removed.");
 	daemon->priv->action_timeout_id = 0;
